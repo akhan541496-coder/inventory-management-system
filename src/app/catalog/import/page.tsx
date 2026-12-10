@@ -1,155 +1,118 @@
 'use client';
 
 import { useState } from 'react';
-import { useRouter } from 'next/navigation';
-import Papa from 'papaparse';
-import { CheckCircle2, Download, Upload } from 'lucide-react';
+import { FileSpreadsheet, Upload } from 'lucide-react';
 import { useInventory } from '@/lib/mockStore';
-import { Variant } from '@/lib/types';
 
-interface ParsedRow {
-  sku: string;
-  styleName: string;
-  category: string;
-  color: string;
-  size: Variant['size'];
-  mrp: number;
-  hsnCode: string;
-  gstPercent: number;
-  storeId: string;
-  qty: number;
-}
+export default function CatalogImportPage() {
+  const { refreshFromBackend } = useInventory();
+  const [csvText, setCsvText] = useState(
+    'sku,styleName,category,color,size,mrp,hsnCode,gstPercent,storeId,qty\nAK-SAR-EMR-FREE,Banarasi Silk Saree,Couture,Emerald Green,FREE,32500,5007,5,mumbai,4'
+  );
+  const [status, setStatus] = useState('');
+  const [submitting, setSubmitting] = useState(false);
 
-export default function BulkImportPage() {
-  const router = useRouter();
-  const { stores, importVariants } = useInventory();
-  const [rows, setRows] = useState<ParsedRow[]>([]);
-  const [fileName, setFileName] = useState('');
+  const handleImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setStatus('');
+    setSubmitting(true);
 
-  const downloadTemplate = () => {
-    const sample = [
-      'sku,styleName,category,color,size,mrp,hsnCode,gstPercent,storeId,qty',
-      'AK-SHAR-EMR-M,Emerald Silk Sharara,Festive,Emerald Green,M,28500,6204,12,store-mum,8',
-      'AK-DUP-GLD-OS,Banarasi Zari Dupatta,Bridal,Gold,OS,12000,6214,12,store-del,12',
-    ].join('\n');
+    try {
+      const lines = csvText
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
 
-    const blob = new Blob([sample], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'amrin-khan-stock-template.csv';
-    a.click();
-    URL.revokeObjectURL(url);
-  };
+      if (lines.length < 2) {
+        setStatus('Add a header row and at least one SKU row.');
+        setSubmitting(false);
+        return;
+      }
 
-  const handleFile = (file: File) => {
-    setFileName(file.name);
-    Papa.parse<Record<string, string>>(file, {
-      header: true,
-      skipEmptyLines: true,
-      complete: (result) => {
-        const cleaned: ParsedRow[] = result.data.map((r) => ({
-          sku: (r.sku || '').trim().toUpperCase(),
-          styleName: (r.styleName || '').trim(),
-          category: (r.category || 'Festive').trim(),
-          color: (r.color || '').trim(),
-          size: ((r.size || 'M').trim().toUpperCase() as Variant['size']),
-          mrp: Number(r.mrp) || 0,
-          hsnCode: (r.hsnCode || '6204').trim(),
-          gstPercent: Number(r.gstPercent) || 12,
-          storeId: (r.storeId || stores[0]?.id || 'store-mum').trim(),
-          qty: Number(r.qty) || 0,
-        }));
-        setRows(cleaned.filter((r) => r.sku && r.styleName));
-      },
-    });
-  };
+      const headers = lines[0].split(',').map((h) => h.trim());
+      const rows = lines.slice(1).map((line) => {
+        const cols = line.split(',').map((c) => c.trim());
+        const record: Record<string, string> = {};
+        headers.forEach((h, idx) => {
+          record[h] = cols[idx] ?? '';
+        });
+        return {
+          sku: record.sku?.toUpperCase() || '',
+          styleName: record.styleName || 'Untitled Style',
+          category: record.category || 'Pret',
+          color: record.color || 'Standard',
+          size: record.size || 'M',
+          mrp: Number(record.mrp || 0),
+          hsnCode: record.hsnCode || '6204',
+          gstPercent: Number(record.gstPercent || 12),
+          storeId: record.storeId || 'mumbai',
+          qty: Number(record.qty || 0),
+        };
+      });
 
-  const handleCommit = () => {
-    if (!rows.length) return;
-    importVariants(rows);
-    router.push('/catalog');
+      const res = await fetch('/api/catalog/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rows }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        setStatus(data.error || 'Import failed.');
+      } else {
+        setStatus(`Imported ${rows.length} SKU row(s) successfully.`);
+        if (refreshFromBackend) void refreshFromBackend();
+      }
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : 'Unable to parse CSV.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
-    <div className="space-y-6 max-w-4xl">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-semibold text-stone-900">Bulk CSV Stock Import</h1>
-          <p className="text-sm text-stone-600">
-            Upload existing Amrin Khan garments in bulk instead of entering them one by one.
-          </p>
-        </div>
-
-        <button
-          onClick={downloadTemplate}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-stone-300 bg-white text-sm font-medium text-stone-800 hover:bg-stone-50"
-        >
-          <Download className="w-4 h-4 text-[#9A7838]" />
-          Download Sample CSV
-        </button>
+    <div className="max-w-3xl space-y-6">
+      <div>
+        <p className="text-xs font-semibold uppercase tracking-widest text-[#9A7838]">
+          Bulk Onboarding
+        </p>
+        <h1 className="text-2xl font-bold text-stone-900">CSV Catalog & Opening Stock Import</h1>
+        <p className="text-sm text-stone-600 mt-1">
+          Paste CSV rows to create new garment variants and load initial store balances.
+        </p>
       </div>
 
-      <label className="flex flex-col items-center justify-center border-2 border-dashed border-stone-300 rounded-xl p-10 bg-white hover:border-[#B69352] cursor-pointer transition">
-        <Upload className="w-8 h-8 text-[#9A7838] mb-2" />
-        <span className="text-sm font-medium text-stone-900">
-          {fileName ? `Selected: ${fileName}` : 'Click to select a .CSV stock sheet'}
-        </span>
-        <span className="text-xs text-stone-500 mt-1">
-          Columns: sku, styleName, category, color, size, mrp, hsnCode, gstPercent, storeId, qty
-        </span>
-        <input
-          type="file"
-          accept=".csv"
-          className="hidden"
-          onChange={(e) => e.target.files?.[0] && handleFile(e.target.files[0])}
-        />
-      </label>
-
-      {rows.length > 0 && (
-        <div className="bg-white border border-stone-200 rounded-xl overflow-hidden">
-          <div className="px-5 py-3.5 bg-[#FAF7F2] border-b border-stone-200 flex items-center justify-between">
-            <span className="text-sm font-semibold text-stone-800">
-              Preview ({rows.length} valid rows ready)
-            </span>
-            <button
-              onClick={handleCommit}
-              className="inline-flex items-center gap-2 px-4 py-1.5 rounded-lg bg-[#1C1B1A] text-[#FAF7F2] text-sm font-medium hover:bg-stone-800"
-            >
-              <CheckCircle2 className="w-4 h-4 text-[#D4AF37]" />
-              Commit Opening Stock
-            </button>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-stone-200 text-stone-500 uppercase">
-                <tr>
-                  <th className="py-2.5 px-4">SKU</th>
-                  <th className="py-2.5 px-4">Style</th>
-                  <th className="py-2.5 px-4">Color / Size</th>
-                  <th className="py-2.5 px-4">MRP</th>
-                  <th className="py-2.5 px-4">Store</th>
-                  <th className="py-2.5 px-4 text-right">Qty</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-stone-100">
-                {rows.map((r) => (
-                  <tr key={r.sku}>
-                    <td className="py-2.5 px-4 font-mono font-semibold">{r.sku}</td>
-                    <td className="py-2.5 px-4">{r.styleName}</td>
-                    <td className="py-2.5 px-4">
-                      {r.color} ({r.size})
-                    </td>
-                    <td className="py-2.5 px-4">₹{r.mrp.toLocaleString('en-IN')}</td>
-                    <td className="py-2.5 px-4">{r.storeId}</td>
-                    <td className="py-2.5 px-4 text-right font-semibold">{r.qty}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+      <form
+        onSubmit={handleImport}
+        className="bg-white border border-stone-200 rounded-xl p-5 space-y-4"
+      >
+        <div className="flex items-center gap-2 text-sm font-semibold text-stone-900">
+          <FileSpreadsheet className="w-4 h-4 text-[#9A7838]" />
+          <span>CSV Payload</span>
         </div>
-      )}
+
+        <textarea
+          rows={8}
+          value={csvText}
+          onChange={(e) => setCsvText(e.target.value)}
+          className="w-full rounded-lg border border-stone-300 p-3 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-[#B69352]"
+        />
+
+        {status && (
+          <p className="text-xs font-medium text-stone-800 bg-[#FAF7F2] border border-stone-200 rounded-lg px-3 py-2">
+            {status}
+          </p>
+        )}
+
+        <button
+          type="submit"
+          disabled={submitting}
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#1C1B1A] text-[#FAF7F2] text-sm font-medium hover:bg-stone-800 disabled:opacity-50"
+        >
+          <Upload className="w-4 h-4" />
+          {submitting ? 'Importing...' : 'Import SKUs'}
+        </button>
+      </form>
     </div>
   );
 }

@@ -30,6 +30,9 @@ const NAV_ITEMS = [
 export function Sidebar() {
   const pathname = usePathname();
 
+  if (pathname === '/login') {
+    return null;
+  }
   return (
     <aside className="flex flex-col w-64 min-h-screen border-r border-stone-200 bg-white p-4 shrink-0 print:hidden">
       <div className="mb-6 px-2">
