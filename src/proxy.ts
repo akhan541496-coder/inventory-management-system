@@ -3,7 +3,7 @@ import { createServerClient } from '@supabase/ssr';
 import { canRoleAccessPath, ROLE_META } from '@/lib/rbac';
 import { Role } from '@/lib/types';
 
-const PUBLIC_PATHS = ['/login', '/api/health'];
+const PUBLIC_PATHS = ['/login', '/signup', '/owner/login', '/api/health'];
 
 function isPublicPath(pathname: string): boolean {
   if (
@@ -62,11 +62,19 @@ export async function proxy(request: NextRequest) {
   if (user && !pathname.startsWith('/api/') && !isPublicPath(pathname)) {
     const { data: profile } = await supabase
       .from('profiles')
-      .select('role')
+      .select('role, status')
       .eq('id', user.id)
       .maybeSingle();
 
     const role = (profile?.role as Role) ?? 'STORE_STAFF';
+    const status = profile?.status ?? 'PENDING';
+
+    if (role !== 'OWNER_ADMIN' && status !== 'APPROVED') {
+      const loginUrl = request.nextUrl.clone();
+      loginUrl.pathname = '/login';
+      loginUrl.search = '';
+      return NextResponse.redirect(loginUrl);
+    }
 
     if (!canRoleAccessPath(role, pathname)) {
       const redirectUrl = request.nextUrl.clone();

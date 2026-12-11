@@ -34,11 +34,12 @@ export async function GET() {
   }
 
   const res = await pool.query(
-    `select p.id, p.email, p.full_name as "fullName", p.role, p.store_id as "storeId",
-            s.name as "storeName"
+    `select p.id, p.email, p.full_name as "fullName", p.role,
+            p.requested_role as "requestedRole", p.status,
+            p.store_id as "storeId", s.name as "storeName"
      from profiles p
      left join stores s on s.id = p.store_id
-     order by p.created_at asc`
+     order by case when p.status = 'PENDING' then 0 else 1 end, p.created_at desc`
   );
 
   return NextResponse.json({ members: res.rows });
@@ -51,11 +52,11 @@ export async function PATCH(request: Request) {
   }
 
   const body = await request.json();
-  const { id, role, storeId, fullName } = body as {
+  const { id, role, storeId, status } = body as {
     id?: string;
     role?: 'OWNER_ADMIN' | 'STORE_MANAGER' | 'STORE_STAFF';
     storeId?: string | null;
-    fullName?: string;
+    status?: 'PENDING' | 'APPROVED' | 'REJECTED';
   };
 
   if (!id || !role || !['OWNER_ADMIN', 'STORE_MANAGER', 'STORE_STAFF'].includes(role)) {
@@ -63,14 +64,16 @@ export async function PATCH(request: Request) {
   }
 
   const normalizedStore = storeId && storeId.trim() !== '' ? storeId.trim() : null;
+  const normalizedStatus =
+    status && ['PENDING', 'APPROVED', 'REJECTED'].includes(status) ? status : 'APPROVED';
 
   await pool.query(
     `update profiles
      set role = $1,
          store_id = $2,
-         full_name = coalesce(nullif($3, ''), full_name)
+         status = $3
      where id = $4`,
-    [role, normalizedStore, fullName?.trim() ?? '', id]
+    [role, normalizedStore, normalizedStatus, id]
   );
 
   return NextResponse.json({ ok: true });

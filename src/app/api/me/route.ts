@@ -26,12 +26,15 @@ export async function GET() {
   } = await supabase.auth.getUser();
 
   if (!user) {
-    return NextResponse.json({ user: null, profile: null }, { status: 200 });
+    return NextResponse.json({ user: null, profile: null }, { status: 401 });
   }
 
   const res = await pool.query(
-    `select id, email, full_name as "fullName", role, store_id as "storeId"
-     from profiles where id = $1 limit 1`,
+    `select id, email, full_name as "fullName", role, store_id as "storeId",
+            status, requested_role as "requestedRole"
+     from profiles
+     where id = $1
+     limit 1`,
     [user.id]
   );
 
@@ -41,6 +44,8 @@ export async function GET() {
     fullName: user.user_metadata?.full_name ?? user.email?.split('@')[0] ?? 'Staff',
     role: 'STORE_STAFF',
     storeId: null,
+    status: 'PENDING',
+    requestedRole: 'STORE_STAFF',
   };
 
   return NextResponse.json({

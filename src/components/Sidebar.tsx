@@ -19,6 +19,8 @@ import { SidebarUserCard } from './SidebarUserCard';
 import { Role } from '@/lib/types';
 import { canRoleAccessPath } from '@/lib/rbac';
 
+const AUTH_ROUTES = ['/login', '/signup', '/owner/login'];
+
 const NAV_ITEMS = [
   { href: '/', label: 'Dashboard', icon: LayoutDashboard },
   { href: '/catalog', label: 'Catalog & Stock', icon: Shirt },
@@ -37,8 +39,11 @@ export function Sidebar() {
   const [role, setRole] = useState<Role | null>(null);
   const [storeLabel, setStoreLabel] = useState<string>('Mumbai • Delhi • Vadodara');
 
+  const isAuthRoute = AUTH_ROUTES.includes(pathname);
+
   useEffect(() => {
-    if (pathname === '/login') return;
+    if (isAuthRoute) return;
+
     fetch('/api/me', { cache: 'no-store' })
       .then((res) => res.json())
       .then((data) => {
@@ -57,9 +62,9 @@ export function Sidebar() {
         }
       })
       .catch(() => {});
-  }, [pathname]);
+  }, [isAuthRoute]);
 
-  if (pathname === '/login') {
+  if (isAuthRoute) {
     return null;
   }
 
