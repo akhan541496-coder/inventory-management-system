@@ -1,5 +1,6 @@
 'use client';
 
+import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import {
@@ -15,6 +16,8 @@ import {
   Users,
 } from 'lucide-react';
 import { SidebarUserCard } from './SidebarUserCard';
+import { Role } from '@/lib/types';
+import { canRoleAccessPath } from '@/lib/rbac';
 
 const NAV_ITEMS = [
   { href: '/', label: 'Dashboard', icon: LayoutDashboard },
@@ -31,10 +34,38 @@ const NAV_ITEMS = [
 
 export function Sidebar() {
   const pathname = usePathname();
+  const [role, setRole] = useState<Role | null>(null);
+  const [storeLabel, setStoreLabel] = useState<string>('Mumbai • Delhi • Vadodara');
+
+  useEffect(() => {
+    if (pathname === '/login') return;
+    fetch('/api/me', { cache: 'no-store' })
+      .then((res) => res.json())
+      .then((data) => {
+        if (data?.profile?.role) {
+          setRole(data.profile.role);
+        }
+        if (data?.profile?.storeId) {
+          const map: Record<string, string> = {
+            mumbai: 'Mumbai Studio',
+            delhi: 'Delhi Studio',
+            vadodara: 'Vadodara Boutique',
+          };
+          setStoreLabel(map[data.profile.storeId] ?? data.profile.storeId);
+        } else {
+          setStoreLabel('Mumbai • Delhi • Vadodara');
+        }
+      })
+      .catch(() => {});
+  }, [pathname]);
 
   if (pathname === '/login') {
     return null;
   }
+
+  const visibleItems = role
+    ? NAV_ITEMS.filter((item) => canRoleAccessPath(role, item.href))
+    : NAV_ITEMS;
 
   return (
     <aside className="flex flex-col w-64 min-h-screen border-r border-stone-200 bg-white p-4 shrink-0 print:hidden">
@@ -43,13 +74,11 @@ export function Sidebar() {
           Amrin Khan
         </p>
         <h1 className="text-lg font-bold text-stone-900">Retail Inventory</h1>
-        <p className="text-[11px] text-stone-500 mt-0.5">
-          Mumbai • Delhi • Vadodara
-        </p>
+        <p className="text-[11px] text-stone-500 mt-0.5">{storeLabel}</p>
       </div>
 
       <nav className="flex-1 space-y-1">
-        {NAV_ITEMS.map(({ href, label, icon: Icon }) => {
+        {visibleItems.map(({ href, label, icon: Icon }) => {
           const isActive =
             href === '/'
               ? pathname === '/'
