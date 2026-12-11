@@ -64,3 +64,5 @@ export interface AppNotification {
   isRead: boolean;
   createdAt: string;
 }
+export type Role = 'OWNER_ADMIN' | 'STORE_MANAGER' | 'STORE_STAFF';
+export type AccountStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
