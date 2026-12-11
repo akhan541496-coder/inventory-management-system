@@ -12,6 +12,7 @@ import {
   ScanLine,
   Shirt,
   ShoppingBag,
+  Users,
 } from 'lucide-react';
 import { SidebarUserCard } from './SidebarUserCard';
 
@@ -25,6 +26,7 @@ const NAV_ITEMS = [
   { href: '/sales', label: 'Counter Sales & Returns', icon: ShoppingBag },
   { href: '/audit', label: 'Stock Audit Log', icon: ClipboardList },
   { href: '/notifications', label: 'Alerts & Notifications', icon: Bell },
+  { href: '/team', label: 'Team & Store Roles', icon: Users },
 ];
 
 export function Sidebar() {
@@ -33,6 +35,7 @@ export function Sidebar() {
   if (pathname === '/login') {
     return null;
   }
+
   return (
     <aside className="flex flex-col w-64 min-h-screen border-r border-stone-200 bg-white p-4 shrink-0 print:hidden">
       <div className="mb-6 px-2">
