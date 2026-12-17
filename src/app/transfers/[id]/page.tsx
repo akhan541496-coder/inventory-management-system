@@ -1,157 +1,243 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { useParams, useRouter } from 'next/navigation';
-import { CheckCircle2 } from 'lucide-react';
-import { QrScannerBox } from '@/components/QrScannerBox';
+import Link from 'next/link';
+import {
+  CheckCircle2,
+  Eye,
+  FileText,
+  Plus,
+  QrCode,
+  Send,
+  ShieldCheck,
+  Truck,
+} from 'lucide-react';
 import { useInventory } from '@/lib/mockStore';
-import { TransferItem } from '@/lib/types';
+import { Role } from '@/lib/types';
 
-export default function ReceiveTransferPage() {
-  const params = useParams<{ id: string }>();
-  const router = useRouter();
-  const { transfers, variants, stores, receiveTransfer } = useInventory();
+function matchesBranch(userStoreId: string | null | undefined, targetStoreId: string) {
+  const u = (userStoreId ?? '').toLowerCase();
+  const t = (targetStoreId ?? '').toLowerCase();
+  if (!u || !t) return false;
+  if (u === t) return true;
+  if (u.includes('mum') && t.includes('mum')) return true;
+  if (u.includes('del') && t.includes('del')) return true;
+  if (u.includes('vad') && t.includes('vad')) return true;
+  return false;
+}
 
-  const challan = transfers.find((t) => t.id === params.id);
-  const [items, setItems] = useState<TransferItem[]>([]);
-  const [scanNotice, setScanNotice] = useState('');
+export default function TransfersPage() {
+  const { transfers, stores, variants, refreshFromBackend } = useInventory();
+  const [me, setMe] = useState<{ role?: Role; storeId?: string | null }>({});
+  const [busyId, setBusyId] = useState<string | null>(null);
 
   useEffect(() => {
-    if (challan) {
-      setItems(
-        challan.items.map((i) => ({
-          ...i,
-          receivedQty: challan.status === 'RECEIVED' ? i.receivedQty : i.sentQty,
-        }))
-      );
+    fetch('/api/me', { cache: 'no-store' })
+      .then((res) => res.text())
+      .then((raw) => {
+        if (!raw) return;
+        const data = JSON.parse(raw);
+        if (data?.profile) {
+          setMe({
+            role: data.profile.role,
+            storeId: data.profile.storeId ?? null,
+          });
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleStageAction = async (transferId: string, action: 'APPROVE' | 'DISPATCH') => {
+    setBusyId(transferId);
+    try {
+      const res = await fetch(`/api/transfers/${encodeURIComponent(transferId)}/stage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      });
+      const raw = await res.text();
+      const data = raw ? JSON.parse(raw) : {};
+      if (!res.ok) {
+        alert(data?.error || 'Action failed');
+        return;
+      }
+      window.dispatchEvent(new Event('notifications-updated'));
+      await refreshFromBackend();
+    } finally {
+      setBusyId(null);
     }
-  }, [challan]);
-
-  if (!challan) {
-    return <p className="text-sm text-stone-600">Transfer challan not found.</p>;
-  }
-
-  const fromStore = stores.find((s) => s.id === challan.fromStoreId)?.name;
-  const toStore = stores.find((s) => s.id === challan.toStoreId)?.name;
-
-  const handleScanVerify = (rawSku: string) => {
-    const sku = rawSku.trim().toUpperCase();
-    const variant = variants.find((v) => v.sku.toUpperCase() === sku);
-    if (!variant) {
-      setScanNotice(`SKU ${sku} is not in this challan.`);
-      return;
-    }
-    const targetLine = items.find((i) => i.variantId === variant.id);
-    if (!targetLine) {
-      setScanNotice(`${sku} is not listed on Challan #${challan.challanNo}.`);
-      return;
-    }
-    setScanNotice(`Verified ${sku} (Expected ${targetLine.sentQty}). Adjust received qty below if needed.`);
   };
 
-  const updateReceivedQty = (variantId: string, qty: number) => {
-    setItems((prev) =>
-      prev.map((i) =>
-        i.variantId === variantId ? { ...i, receivedQty: Math.max(0, qty) } : i
-      )
-    );
-  };
-
-  const updateNote = (variantId: string, note: string) => {
-    setItems((prev) =>
-      prev.map((i) => (i.variantId === variantId ? { ...i, discrepancyNote: note } : i))
-    );
-  };
-
-  const handleConfirm = () => {
-    receiveTransfer(challan.id, items);
-    router.push('/notifications');
-  };
+  const canCreateChallan = me.role === 'OWNER_ADMIN' || me.role === 'STORE_MANAGER';
 
   return (
-    <div className="space-y-6 max-w-4xl">
-      <div>
-        <h1 className="text-2xl font-semibold text-stone-900">
-          Verify & Receive Challan #{challan.challanNo}
-        </h1>
-        <p className="text-sm text-stone-600">
-          {fromStore} → {toStore} • Confirming receipt updates {toStore} stock and alerts Owner/Admin.
-        </p>
-      </div>
-
-      {challan.status === 'IN_TRANSIT' && (
-        <QrScannerBox
-          onScan={handleScanVerify}
-          placeholder="Scan arriving garment SKU to verify against challan"
-        />
-      )}
-
-      {scanNotice && (
-        <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-xl p-3 text-xs font-medium">
-          {scanNotice}
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold text-stone-900">Inter-Store Transfers</h1>
+          <p className="text-sm text-stone-600">
+            4-Step Branch Flow: Create Challan → Receiving Store Approves → Sending Store Dispatches → Receiving Store Scans QR / SKU to Confirm.
+          </p>
         </div>
-      )}
 
-      <div className="bg-white border border-stone-200 rounded-xl overflow-hidden divide-y divide-stone-100">
-        {items.map((item) => {
-          const v = variants.find((vr) => vr.id === item.variantId);
-          return (
-            <div
-              key={item.variantId}
-              className="p-5 flex flex-wrap items-center justify-between gap-4 text-sm"
-            >
-              <div>
-                <p className="font-mono text-xs font-bold text-stone-900">{v?.sku}</p>
-                <p className="font-medium text-stone-800">
-                  {v?.styleName} • {v?.color} ({v?.size})
-                </p>
-                <p className="text-xs text-stone-500">Dispatched Qty: {item.sentQty}</p>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-3">
-                <label className="text-xs text-stone-600">
-                  Received Qty:
-                  <input
-                    type="number"
-                    min={0}
-                    max={item.sentQty}
-                    disabled={challan.status === 'RECEIVED'}
-                    value={item.receivedQty}
-                    onChange={(e) => updateReceivedQty(item.variantId, Number(e.target.value))}
-                    className="ml-2 w-20 border border-stone-300 rounded-lg px-2.5 py-1.5 text-sm font-semibold text-right disabled:bg-stone-100"
-                  />
-                </label>
-
-                <input
-                  type="text"
-                  disabled={challan.status === 'RECEIVED'}
-                  placeholder="Missing / damage note (optional)"
-                  value={item.discrepancyNote ?? ''}
-                  onChange={(e) => updateNote(item.variantId, e.target.value)}
-                  className="border border-stone-300 rounded-lg px-3 py-1.5 text-xs w-56 disabled:bg-stone-100"
-                />
-              </div>
-            </div>
-          );
-        })}
-      </div>
-
-      {challan.status === 'IN_TRANSIT' ? (
-        <div className="flex justify-end">
-          <button
-            type="button"
-            onClick={handleConfirm}
-            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#1C1B1A] text-[#FAF7F2] text-sm font-semibold hover:bg-stone-800"
+        {canCreateChallan && (
+          <Link
+            href="/transfers/new"
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#1C1B1A] text-[#FAF7F2] text-sm font-medium hover:bg-stone-800"
           >
-            <CheckCircle2 className="w-4 h-4 text-[#D4AF37]" />
-            Confirm Receipt & Notify Owner/Admin
-          </button>
-        </div>
-      ) : (
-        <p className="text-sm font-semibold text-emerald-800">
-          This challan was already received on {challan.receivedAt}.
-        </p>
-      )}
+            <Plus className="w-4 h-4 text-[#D4AF37]" />
+            New Dispatch Challan
+          </Link>
+        )}
+      </div>
+
+      <div className="space-y-3">
+        {transfers.length === 0 ? (
+          <div className="bg-white border border-stone-200 rounded-xl p-8 text-center text-sm text-stone-500">
+            No inter-store transfers recorded yet.
+          </div>
+        ) : (
+          transfers.map((tr) => {
+            const fromStore = stores.find((s) => s.id === tr.fromStoreId);
+            const toStore = stores.find((s) => s.id === tr.toStoreId);
+            const totalUnits = tr.items.reduce((sum, i) => sum + i.sentQty, 0);
+
+            const isFromVadodara =
+              tr.fromStoreId.toLowerCase().includes('vad') ||
+              (fromStore?.name ?? '').toLowerCase().includes('vadodara');
+            const isToVadodara =
+              tr.toStoreId.toLowerCase().includes('vad') ||
+              (toStore?.name ?? '').toLowerCase().includes('vadodara');
+
+            const isSenderAuthority = isFromVadodara
+              ? me.role === 'OWNER_ADMIN'
+              : me.role === 'STORE_MANAGER' && matchesBranch(me.storeId, tr.fromStoreId);
+
+            const isReceiverAuthority = isToVadodara
+              ? me.role === 'OWNER_ADMIN'
+              : me.role === 'STORE_MANAGER' && matchesBranch(me.storeId, tr.toStoreId);
+
+            const showApproveBtn = tr.status === 'PENDING_APPROVAL' && isReceiverAuthority;
+            const showDispatchBtn = tr.status === 'APPROVED_FOR_DISPATCH' && isSenderAuthority;
+            const showConfirmScanBtn = tr.status === 'IN_TRANSIT' && isReceiverAuthority;
+
+            return (
+              <div
+                key={tr.id}
+                className="bg-white border border-stone-200 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4"
+              >
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span className="font-bold text-stone-900">#{tr.challanNo}</span>
+
+                    {tr.status === 'PENDING_APPROVAL' && (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-100 text-amber-900">
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                        Awaiting {toStore?.name ?? tr.toStoreId} Approval
+                      </span>
+                    )}
+
+                    {tr.status === 'APPROVED_FOR_DISPATCH' && (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-blue-100 text-blue-900">
+                        <Send className="w-3.5 h-3.5" />
+                        Approved • Ready for {fromStore?.name ?? tr.fromStoreId} Dispatch
+                      </span>
+                    )}
+
+                    {tr.status === 'IN_TRANSIT' && (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-purple-100 text-purple-900">
+                        <Truck className="w-3.5 h-3.5" />
+                        In Transit • Awaiting QR Scan at {toStore?.name ?? tr.toStoreId}
+                      </span>
+                    )}
+
+                    {tr.status === 'RECEIVED' && (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-900">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        Confirmed & Received
+                      </span>
+                    )}
+
+                    <span className="text-xs text-stone-500">via {tr.carrier}</span>
+
+                    {!showApproveBtn && !showDispatchBtn && !showConfirmScanBtn && tr.status !== 'RECEIVED' && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-stone-100 px-2 py-0.5 text-[11px] font-medium text-stone-600">
+                        <Eye className="w-3 h-3" />
+                        View Only
+                      </span>
+                    )}
+                  </div>
+
+                  <p className="text-sm font-medium text-stone-800">
+                    {fromStore?.name ?? tr.fromStoreId} → {toStore?.name ?? tr.toStoreId}{' '}
+                    <span className="text-stone-500 font-normal">({totalUnits} pieces)</span>
+                  </p>
+
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    {tr.items.map((item) => {
+                      const v = variants.find((x) => x.id === item.variantId);
+                      return (
+                        <span
+                          key={item.variantId}
+                          className="text-xs px-2 py-0.5 rounded bg-[#FAF7F2] border border-stone-200 font-mono text-stone-700"
+                        >
+                          {v?.sku ?? item.variantId} × {item.sentQty}
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span className="text-xs text-stone-400 mr-1">{tr.dispatchedAt}</span>
+
+                  <Link
+                    href={`/transfers/${tr.id}/challan`}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs font-medium text-stone-800 hover:bg-stone-50"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    A4 Challan
+                  </Link>
+
+                  {showApproveBtn && (
+                    <button
+                      type="button"
+                      disabled={busyId === tr.id}
+                      onClick={() => void handleStageAction(tr.id, 'APPROVE')}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#B69352] text-[#1C1B1A] text-xs font-bold hover:opacity-95 disabled:opacity-50"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      {busyId === tr.id ? 'Approving...' : 'Approve Challan'}
+                    </button>
+                  )}
+
+                  {showDispatchBtn && (
+                    <button
+                      type="button"
+                      disabled={busyId === tr.id}
+                      onClick={() => void handleStageAction(tr.id, 'DISPATCH')}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#1C1B1A] text-[#FAF7F2] text-xs font-bold hover:bg-stone-800 disabled:opacity-50"
+                    >
+                      <Send className="w-3.5 h-3.5 text-[#D4AF37]" />
+                      {busyId === tr.id ? 'Dispatching...' : 'Dispatch Parcel'}
+                    </button>
+                  )}
+
+                  {showConfirmScanBtn && (
+                    <Link
+                      href={`/transfers/${tr.id}/receive`}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#B69352] text-[#1C1B1A] text-xs font-bold hover:opacity-95"
+                    >
+                      <QrCode className="w-3.5 h-3.5" />
+                      Scan QR / SKU & Confirm
+                    </Link>
+                  )}
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
     </div>
   );
 }

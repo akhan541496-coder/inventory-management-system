@@ -66,8 +66,12 @@ export async function proxy(request: NextRequest) {
       .eq('id', user.id)
       .maybeSingle();
 
-    const role = (profile?.role as Role) ?? 'STORE_STAFF';
-    const status = profile?.status ?? 'PENDING';
+    const metaRole = user.user_metadata?.role as Role | undefined;
+    const role: Role = (profile?.role as Role) ?? metaRole ?? 'STORE_STAFF';
+    const status =
+      profile?.status ??
+      (user.user_metadata?.status as string | undefined) ??
+      'APPROVED';
 
     if (role !== 'OWNER_ADMIN' && status !== 'APPROVED') {
       const loginUrl = request.nextUrl.clone();

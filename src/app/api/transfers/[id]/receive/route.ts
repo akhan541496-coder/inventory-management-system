@@ -1,4 +1,6 @@
 import { NextResponse } from 'next/server';
+import { cookies } from 'next/headers';
+import { createServerClient } from '@supabase/ssr';
 import { pool } from '@/lib/db';
 import { requireRole } from '@/lib/apiAuth';
 import { sendArrivalAlerts } from '@/lib/alerts';
@@ -10,12 +12,42 @@ interface VerifiedLineInput {
   discrepancyNote?: string;
 }
 
+async function getCallerStoreId(): Promise<string | null> {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  if (!url || !anonKey) return null;
+
+  const cookieStore = await cookies();
+  const supabase = createServerClient(url, anonKey, {
+    cookies: {
+      getAll() {
+        return cookieStore.getAll();
+      },
+      setAll() {},
+    },
+  });
+
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return null;
+
+  const res = await pool.query(
+    `select lower(trim(store_id)) as "storeId" from profiles where id = $1 limit 1`,
+    [user.id]
+  );
+  return res.rows[0]?.storeId ?? null;
+}
+
 export async function POST(
   req: Request,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = await requireRole(['OWNER_ADMIN', 'STORE_MANAGER', 'STORE_STAFF']);
+  // Store Managers approve branch deliveries; Owner approves only Vadodara HQ deliveries
+  const auth = await requireRole(['OWNER_ADMIN', 'STORE_MANAGER']);
   if (!auth.ok) return auth.response;
+
+  const callerStoreId = await getCallerStoreId();
 
   const client = await pool.connect();
   try {
@@ -29,7 +61,8 @@ export async function POST(
     await client.query('BEGIN');
 
     const trRes = await client.query(
-      `select id, challan_no, from_store_id, to_store_id, status
+      `select id, challan_no, lower(trim(from_store_id)) as from_store_id,
+              lower(trim(to_store_id)) as to_store_id, status
        from transfers where id = $1 or challan_no = $1 limit 1`,
       [id]
     );
@@ -38,6 +71,22 @@ export async function POST(
     }
 
     const transfer = trRes.rows[0];
+
+    const isReceivingManager =
+      auth.role === 'STORE_MANAGER' && callerStoreId === transfer.to_store_id;
+    const isVadodaraOwnerReceipt =
+      auth.role === 'OWNER_ADMIN' && transfer.to_store_id === 'vadodara';
+
+    if (!isReceivingManager && !isVadodaraOwnerReceipt) {
+      await client.query('ROLLBACK');
+      return NextResponse.json(
+        {
+          error: `Access denied: Only the receiving authority for ${transfer.to_store_id.toUpperCase()} can approve this challan.`,
+        },
+        { status: 403 }
+      );
+    }
+
     if (transfer.status === 'RECEIVED') {
       throw new Error('Transfer challan has already been received.');
     }
@@ -89,7 +138,7 @@ export async function POST(
             line.variantId,
             receivedQty,
             `CHALLAN #${transfer.challan_no}`,
-            body.actorRole ?? auth.role,
+            auth.role,
           ]
         );
       }
@@ -100,16 +149,37 @@ export async function POST(
       [transfer.id]
     );
 
-    const title = `Challan #${transfer.challan_no} Received at ${toName}`;
-    const message = `+${totalReceived} units added to ${toName} from ${fromName}.${
+    const approverLabel =
+      auth.role === 'OWNER_ADMIN' ? 'Owner / HQ' : `${toName} Store Manager`;
+    const title = `Challan #${transfer.challan_no} Approved & Received at ${toName}`;
+    const message = `${approverLabel} approved +${totalReceived} units from ${fromName}.${
       hasDiscrepancy ? ' Discrepancy flagged—review challan.' : ''
     }`;
 
+    // 1. Notify Owner / HQ (View Only)
     await client.query(
-      `insert into notifications (title, message, transfer_id, recipient_role, is_read)
-       values ($1, $2, $3, 'OWNER_ADMIN', false)`,
+      `insert into notifications (title, message, transfer_id, recipient_role, recipient_store_id, can_approve, is_read)
+       values ($1, $2, $3, 'OWNER_ADMIN', null, false, false)`,
       [title, message, transfer.id]
     );
+
+    // 2. Notify Sending Store Manager (View Only, if sent from Mumbai or Delhi)
+    if (transfer.from_store_id !== 'vadodara') {
+      await client.query(
+        `insert into notifications (title, message, transfer_id, recipient_role, recipient_store_id, can_approve, is_read)
+         values ($1, $2, $3, 'STORE_MANAGER', $4, false, false)`,
+        [title, message, transfer.id, transfer.from_store_id]
+      );
+    }
+
+    // 3. Notify Receiving Store Manager (View Only confirmation, if received at Mumbai or Delhi)
+    if (transfer.to_store_id !== 'vadodara') {
+      await client.query(
+        `insert into notifications (title, message, transfer_id, recipient_role, recipient_store_id, can_approve, is_read)
+         values ($1, $2, $3, 'STORE_MANAGER', $4, false, false)`,
+        [title, message, transfer.id, transfer.to_store_id]
+      );
+    }
 
     await client.query('COMMIT');
     void sendArrivalAlerts({ title, message });
