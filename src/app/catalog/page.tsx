@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Camera,
   Check,
@@ -13,6 +13,12 @@ import {
 } from 'lucide-react';
 import { useInventory } from '@/lib/mockStore';
 import { Role, Store, Variant } from '@/lib/types';
+import {
+  fetchSharedPhotoMap,
+  isValidSharedPhotoUrl,
+  normalizePhotoKey,
+  uploadSharedVariantPhoto,
+} from '@/lib/photoStorage';
 
 interface InventoryRow {
   rowKey: string;
@@ -29,15 +35,6 @@ function formatInr(amount: number): string {
     currency: 'INR',
     maximumFractionDigits: 0,
   }).format(amount);
-}
-
-function fileToDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(new Error('Failed to read image file'));
-    reader.readAsDataURL(file);
-  });
 }
 
 function findStoreIdByKeyword(
@@ -62,19 +59,32 @@ export default function CatalogPage() {
     variants,
     balances,
     refreshFromBackend,
-    importVariants,
     updateVariantAndStock,
     deleteVariant,
   } = useInventory();
 
   const [role, setRole] = useState<Role>(currentRole);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [photoMap, setPhotoMap] = useState<Record<string, string>>({});
+
+  const syncSharedPhotos = useCallback(async () => {
+    const latest = await fetchSharedPhotoMap();
+    setPhotoMap(latest);
+    return latest;
+  }, []);
 
   useEffect(() => {
     setRole(currentRole);
   }, [currentRole]);
 
   useEffect(() => {
-    fetch('/api/me', { cache: 'no-store' })
+    void syncSharedPhotos();
+  }, [syncSharedPhotos]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch('/api/me', { cache: 'no-store', signal: controller.signal })
       .then((res) => res.text())
       .then((raw) => {
         if (!raw) return;
@@ -88,6 +98,8 @@ export default function CatalogPage() {
         }
       })
       .catch(() => {});
+
+    return () => controller.abort();
   }, [setCurrentRole, setActiveStoreId]);
 
   const isOwner = role === 'OWNER_ADMIN';
@@ -119,7 +131,7 @@ export default function CatalogPage() {
   const [newStoreId, setNewStoreId] = useState<string>(
     activeStoreId || vadodaraStoreId
   );
-  const [newPhotoUrl, setNewPhotoUrl] = useState<string | undefined>(undefined);
+  const [newPhotoFile, setNewPhotoFile] = useState<File | null>(null);
   const [formNotice, setFormNotice] = useState('');
 
   useEffect(() => {
@@ -132,6 +144,10 @@ export default function CatalogPage() {
 
   // Edit modal state
   const [editingRow, setEditingRow] = useState<InventoryRow | null>(null);
+  const [editPhotoFile, setEditPhotoFile] = useState<File | null>(null);
+  const [editPhotoPreview, setEditPhotoPreview] = useState<string | undefined>(
+    undefined
+  );
   const [editForm, setEditForm] = useState<{
     sku: string;
     styleName: string;
@@ -140,11 +156,31 @@ export default function CatalogPage() {
     qty: number;
     photoUrl?: string;
   } | null>(null);
+  const [editError, setEditError] = useState('');
 
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
 
+  useEffect(() => {
+    return () => {
+      if (editPhotoPreview?.startsWith('blob:')) {
+        URL.revokeObjectURL(editPhotoPreview);
+      }
+    };
+  }, [editPhotoPreview]);
+
   const canManageStoreRow = (rowStoreId: string) =>
     isOwner || rowStoreId === activeStoreId;
+
+  const getSharedPhoto = useCallback(
+    (variant: Variant): string | undefined => {
+      const key = normalizePhotoKey(variant.sku);
+      const fromServerMap = photoMap[key];
+      if (isValidSharedPhotoUrl(fromServerMap)) return fromServerMap;
+      if (isValidSharedPhotoUrl(variant.photoUrl)) return variant.photoUrl;
+      return undefined;
+    },
+    [photoMap]
+  );
 
   const lowStockThreshold = 4;
   const totalLowStockItems = useMemo(
@@ -155,6 +191,15 @@ export default function CatalogPage() {
   );
 
   const allRows: InventoryRow[] = useMemo(() => {
+    const skuPhotoLookup = new Map<string, string>();
+    for (const v of variants) {
+      const key = normalizePhotoKey(v.sku);
+      const candidate = getSharedPhoto(v);
+      if (candidate && !skuPhotoLookup.has(key)) {
+        skuPhotoLookup.set(key, candidate);
+      }
+    }
+
     const list: InventoryRow[] = [];
     for (const store of stores) {
       for (const variant of variants) {
@@ -163,9 +208,11 @@ export default function CatalogPage() {
         );
         const qty = Number(bal?.availableQty) || 0;
         const inTransitQty = Number(bal?.inTransitQty) || 0;
+        const sharedPhoto = skuPhotoLookup.get(normalizePhotoKey(variant.sku));
+
         list.push({
           rowKey: `${store.id}::${variant.id}`,
-          variant,
+          variant: { ...variant, photoUrl: sharedPhoto },
           storeId: store.id,
           storeName: store.name,
           qty,
@@ -174,7 +221,7 @@ export default function CatalogPage() {
       }
     }
     return list;
-  }, [stores, variants, balances]);
+  }, [stores, variants, balances, getSharedPhoto]);
 
   const filteredRows = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -199,6 +246,15 @@ export default function CatalogPage() {
     });
   }, [allRows, selectedStoreId, lowStockOnly, search]);
 
+  const handleRefresh = async () => {
+    setIsRefreshing(true);
+    try {
+      await Promise.all([refreshFromBackend(), syncSharedPhotos()]);
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
+
   const handleSelectStoreFilter = (storeId: string) => {
     setSelectedStoreId(storeId);
     if (isOwner && storeId !== 'ALL') {
@@ -206,7 +262,7 @@ export default function CatalogPage() {
     }
   };
 
-  const handleAddStockSubmit = (e: React.FormEvent) => {
+  const handleAddStockSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormNotice('');
 
@@ -244,46 +300,85 @@ export default function CatalogPage() {
         .replace(/^-|-$/g, '')
         .slice(0, 24);
 
+    const normSku = normalizePhotoKey(sku);
     const styleName = existingVariant?.styleName ?? rawInput;
     const category = newCategory.trim() || existingVariant?.category || 'COUTURE';
     const mrp = newMrp.trim() ? parsedMrp : existingVariant?.mrp ?? 0;
 
-    importVariants([
-      {
-        sku,
-        styleName,
-        category,
-        color: existingVariant?.color || 'Standard',
-        size: existingVariant?.size || 'FREE',
-        mrp,
-        hsnCode: existingVariant?.hsnCode || '6204',
-        gstPercent: existingVariant?.gstPercent || 12,
-        storeId: targetStoreId,
-        qty: parsedQty,
-      },
-    ]);
+    setIsSaving(true);
+    try {
+      let savedPhotoUrl =
+        photoMap[normSku] ||
+        (isValidSharedPhotoUrl(existingVariant?.photoUrl)
+          ? existingVariant.photoUrl
+          : undefined);
 
-    if (newPhotoUrl && existingVariant?.id) {
-      const storeQtys: Record<string, number> = {};
-      for (const s of stores) {
-        const b = balances.find(
-          (item) => item.storeId === s.id && item.variantId === existingVariant.id
-        );
-        storeQtys[s.id] =
-          (Number(b?.availableQty) || 0) + (s.id === targetStoreId ? parsedQty : 0);
+      if (newPhotoFile) {
+        savedPhotoUrl = await uploadSharedVariantPhoto({
+          file: newPhotoFile,
+          sku: normSku,
+          variantId: existingVariant?.id,
+        });
       }
-      updateVariantAndStock(existingVariant.id, { photoUrl: newPhotoUrl }, storeQtys);
-    }
 
-    setNewTitleOrSku('');
-    setNewMrp('');
-    setNewQty('1');
-    setNewPhotoUrl(undefined);
-    setFormNotice('Stock added.');
+      const res = await fetch('/api/catalog/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          actorRole: role,
+          rows: [
+            {
+              sku: normSku,
+              styleName,
+              category,
+              color: existingVariant?.color || 'Standard',
+              size: existingVariant?.size || 'OS',
+              mrp,
+              hsnCode: existingVariant?.hsnCode || '6204',
+              gstPercent: existingVariant?.gstPercent || 12,
+              photoUrl: savedPhotoUrl ?? null,
+              storeId: targetStoreId,
+              qty: parsedQty,
+              actorRole: role,
+            },
+          ],
+        }),
+      });
+
+      const payload = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        throw new Error(payload.error || 'Failed to save stock.');
+      }
+
+      if (savedPhotoUrl) {
+        setPhotoMap((prev) => ({ ...prev, [normSku]: savedPhotoUrl! }));
+      }
+
+      await Promise.all([refreshFromBackend(), syncSharedPhotos()]);
+
+      setNewTitleOrSku('');
+      setNewMrp('');
+      setNewQty('1');
+      setNewPhotoFile(null);
+      setFormNotice(
+        savedPhotoUrl
+          ? 'Stock added and photo synced across all stores.'
+          : 'Stock added.'
+      );
+    } catch (err) {
+      setFormNotice(
+        err instanceof Error ? err.message : 'Could not add stock.'
+      );
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   const openEdit = (row: InventoryRow) => {
     if (!canManageStoreRow(row.storeId)) return;
+    setEditError('');
+    setEditPhotoFile(null);
+    setEditPhotoPreview(undefined);
     setEditingRow(row);
     setEditForm({
       sku: row.variant.sku,
@@ -291,39 +386,73 @@ export default function CatalogPage() {
       category: row.variant.category,
       mrp: row.variant.mrp,
       qty: row.qty,
-      photoUrl: row.variant.photoUrl,
+      photoUrl: getSharedPhoto(row.variant),
     });
   };
 
-  const handleSaveEdit = () => {
+  const closeEdit = () => {
+    setEditingRow(null);
+    setEditForm(null);
+    setEditPhotoFile(null);
+    setEditPhotoPreview(undefined);
+    setEditError('');
+  };
+
+  const handleSaveEdit = async () => {
     if (!editingRow || !editForm) return;
     if (!canManageStoreRow(editingRow.storeId)) return;
 
-    const storeQtys: Record<string, number> = {};
-    for (const s of stores) {
-      const existingBal = balances.find(
-        (b) => b.storeId === s.id && b.variantId === editingRow.variant.id
+    const finalSku = normalizePhotoKey(editForm.sku || editingRow.variant.sku);
+    setIsSaving(true);
+    setEditError('');
+
+    try {
+      let finalPhotoUrl = editForm.photoUrl;
+
+      if (editPhotoFile) {
+        finalPhotoUrl = await uploadSharedVariantPhoto({
+          file: editPhotoFile,
+          sku: finalSku,
+          variantId: editingRow.variant.id,
+        });
+      }
+
+      if (finalPhotoUrl && isValidSharedPhotoUrl(finalPhotoUrl)) {
+        setPhotoMap((prev) => ({ ...prev, [finalSku]: finalPhotoUrl! }));
+      }
+
+      const storeQtys: Record<string, number> = {};
+      for (const s of stores) {
+        const existingBal = balances.find(
+          (b) => b.storeId === s.id && b.variantId === editingRow.variant.id
+        );
+        storeQtys[s.id] =
+          s.id === editingRow.storeId
+            ? Math.max(0, Math.floor(Number(editForm.qty) || 0))
+            : Number(existingBal?.availableQty) || 0;
+      }
+
+      updateVariantAndStock(
+        editingRow.variant.id,
+        {
+          sku: finalSku,
+          styleName: editForm.styleName.trim() || editingRow.variant.styleName,
+          category: editForm.category.trim() || editingRow.variant.category,
+          mrp: Math.max(0, Number(editForm.mrp) || 0),
+          photoUrl: finalPhotoUrl,
+        },
+        storeQtys
       );
-      storeQtys[s.id] =
-        s.id === editingRow.storeId
-          ? Math.max(0, Math.floor(Number(editForm.qty) || 0))
-          : Number(existingBal?.availableQty) || 0;
+
+      await Promise.all([refreshFromBackend(), syncSharedPhotos()]);
+      closeEdit();
+    } catch (err) {
+      setEditError(
+        err instanceof Error ? err.message : 'Failed to save changes.'
+      );
+    } finally {
+      setIsSaving(false);
     }
-
-    updateVariantAndStock(
-      editingRow.variant.id,
-      {
-        sku: editForm.sku.trim().toUpperCase() || editingRow.variant.sku,
-        styleName: editForm.styleName.trim() || editingRow.variant.styleName,
-        category: editForm.category.trim() || editingRow.variant.category,
-        mrp: Math.max(0, Number(editForm.mrp) || 0),
-        photoUrl: editForm.photoUrl,
-      },
-      storeQtys
-    );
-
-    setEditingRow(null);
-    setEditForm(null);
   };
 
   const handleDeleteRow = (row: InventoryRow) => {
@@ -417,18 +546,19 @@ export default function CatalogPage() {
 
           <button
             type="button"
-            onClick={() => void refreshFromBackend()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-stone-200 bg-white text-xs font-semibold text-stone-800 hover:bg-stone-50"
+            disabled={isRefreshing}
+            onClick={() => void handleRefresh()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-stone-200 bg-white text-xs font-semibold text-stone-800 hover:bg-stone-50 disabled:opacity-60"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Refresh
+            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+            {isRefreshing ? 'Refreshing...' : 'Refresh'}
           </button>
         </div>
       </div>
 
       {/* Inline Add Stock Form */}
       <form
-        onSubmit={handleAddStockSubmit}
+        onSubmit={(e) => void handleAddStockSubmit(e)}
         className="bg-white border border-stone-200 rounded-xl p-4 space-y-3"
       >
         <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
@@ -481,17 +611,14 @@ export default function CatalogPage() {
           <label className="md:col-span-3 cursor-pointer flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg border border-dashed border-stone-300 bg-white text-xs font-medium text-stone-800 hover:bg-stone-50">
             <Camera className="w-4 h-4 text-stone-600 shrink-0" />
             <span className="truncate">
-              {newPhotoUrl ? 'Photo Attached ✓' : 'Upload Product Photo *'}
+              {newPhotoFile ? `${newPhotoFile.name} ✓` : 'Upload Product Photo *'}
             </span>
             <input
               type="file"
               accept="image/*"
               className="hidden"
-              onChange={async (e) => {
-                const file = e.target.files?.[0];
-                if (file) {
-                  setNewPhotoUrl(await fileToDataUrl(file));
-                }
+              onChange={(e) => {
+                setNewPhotoFile(e.target.files?.[0] ?? null);
                 e.target.value = '';
               }}
             />
@@ -499,10 +626,11 @@ export default function CatalogPage() {
 
           <button
             type="submit"
-            className="md:col-span-3 inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-[#1C1B1A] text-white text-xs font-semibold hover:bg-stone-800"
+            disabled={isSaving}
+            className="md:col-span-3 inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-[#1C1B1A] text-white text-xs font-semibold hover:bg-stone-800 disabled:opacity-60"
           >
             <Plus className="w-4 h-4" />
-            Add Stock
+            {isSaving ? 'Saving...' : 'Add Stock'}
           </button>
         </div>
 
@@ -656,10 +784,7 @@ export default function CatalogPage() {
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  setEditingRow(null);
-                  setEditForm(null);
-                }}
+                onClick={closeEdit}
                 className="p-1 rounded-lg text-stone-500 hover:bg-stone-100"
               >
                 <X className="w-4 h-4" />
@@ -668,9 +793,9 @@ export default function CatalogPage() {
 
             <div className="space-y-3 text-xs">
               <div className="flex items-center gap-3">
-                {editForm.photoUrl ? (
+                {editPhotoPreview || editForm.photoUrl ? (
                   <img
-                    src={editForm.photoUrl}
+                    src={editPhotoPreview || editForm.photoUrl}
                     alt={editForm.styleName}
                     className="w-14 h-14 rounded-lg object-cover border border-stone-200"
                   />
@@ -680,18 +805,19 @@ export default function CatalogPage() {
                   </div>
                 )}
                 <label className="cursor-pointer px-3 py-1.5 rounded-lg border border-stone-300 font-semibold text-stone-800 hover:bg-stone-50">
-                  Change Photo
+                  {editPhotoFile ? 'Photo Selected ✓' : 'Change Photo'}
                   <input
                     type="file"
                     accept="image/*"
                     className="hidden"
-                    onChange={async (e) => {
+                    onChange={(e) => {
                       const file = e.target.files?.[0];
                       if (file) {
-                        setEditForm({
-                          ...editForm,
-                          photoUrl: await fileToDataUrl(file),
-                        });
+                        if (editPhotoPreview?.startsWith('blob:')) {
+                          URL.revokeObjectURL(editPhotoPreview);
+                        }
+                        setEditPhotoFile(file);
+                        setEditPhotoPreview(URL.createObjectURL(file));
                       }
                       e.target.value = '';
                     }}
@@ -778,25 +904,27 @@ export default function CatalogPage() {
                   />
                 </div>
               </div>
+
+              {editError && (
+                <p className="text-red-600 font-medium">{editError}</p>
+              )}
             </div>
 
             <div className="flex justify-end gap-2 pt-3 border-t border-stone-100">
               <button
                 type="button"
-                onClick={() => {
-                  setEditingRow(null);
-                  setEditForm(null);
-                }}
+                onClick={closeEdit}
                 className="px-3.5 py-2 rounded-lg border border-stone-300 text-xs font-semibold text-stone-700 hover:bg-stone-50"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                onClick={handleSaveEdit}
-                className="px-4 py-2 rounded-lg bg-[#1C1B1A] text-white text-xs font-semibold hover:bg-stone-800"
+                disabled={isSaving}
+                onClick={() => void handleSaveEdit()}
+                className="px-4 py-2 rounded-lg bg-[#1C1B1A] text-white text-xs font-semibold hover:bg-stone-800 disabled:opacity-60"
               >
-                Save Changes
+                {isSaving ? 'Saving...' : 'Save Changes'}
               </button>
             </div>
           </div>

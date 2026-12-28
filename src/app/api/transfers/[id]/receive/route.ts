@@ -1,194 +1,172 @@
-import { NextResponse } from 'next/server';
-import { cookies } from 'next/headers';
-import { createServerClient } from '@supabase/ssr';
+import { NextRequest, NextResponse } from 'next/server';
 import { pool } from '@/lib/db';
-import { requireRole } from '@/lib/apiAuth';
-import { sendArrivalAlerts } from '@/lib/alerts';
+import { emitDualStoreTransferNotifications } from '@/lib/transferNotifications';
 
-interface VerifiedLineInput {
-  variantId: string;
-  sentQty: number;
-  receivedQty: number;
-  discrepancyNote?: string;
-}
-
-async function getCallerStoreId(): Promise<string | null> {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-  if (!url || !anonKey) return null;
-
-  const cookieStore = await cookies();
-  const supabase = createServerClient(url, anonKey, {
-    cookies: {
-      getAll() {
-        return cookieStore.getAll();
-      },
-      setAll() {},
-    },
-  });
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return null;
-
-  const res = await pool.query(
-    `select lower(trim(store_id)) as "storeId" from profiles where id = $1 limit 1`,
-    [user.id]
-  );
-  return res.rows[0]?.storeId ?? null;
+interface IncomingItem {
+  variantId?: string;
+  variant_id?: string;
+  sku?: string;
+  sentQty?: number;
+  sent_qty?: number;
+  receivedQty?: number;
+  received_qty?: number;
+  qty?: number;
 }
 
 export async function POST(
-  req: Request,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  // Store Managers approve branch deliveries; Owner approves only Vadodara HQ deliveries
-  const auth = await requireRole(['OWNER_ADMIN', 'STORE_MANAGER']);
-  if (!auth.ok) return auth.response;
+  const { id } = await context.params;
+  const transferId = decodeURIComponent(id ?? '').trim();
 
-  const callerStoreId = await getCallerStoreId();
+  if (!transferId || transferId === '[id]') {
+    return NextResponse.json({ error: 'Invalid transfer id.' }, { status: 400 });
+  }
+
+  const body = (await req.json().catch(() => ({}))) as {
+    items?: IncomingItem[];
+    actorRole?: string;
+  };
 
   const client = await pool.connect();
   try {
-    const { id } = await context.params;
-    const body = (await req.json()) as { items: VerifiedLineInput[]; actorRole?: string };
+    await client.query('begin');
 
-    if (!Array.isArray(body.items) || body.items.length === 0) {
-      return NextResponse.json({ error: 'No verified items provided.' }, { status: 400 });
-    }
-
-    await client.query('BEGIN');
-
-    const trRes = await client.query(
-      `select id, challan_no, lower(trim(from_store_id)) as from_store_id,
-              lower(trim(to_store_id)) as to_store_id, status
-       from transfers where id = $1 or challan_no = $1 limit 1`,
-      [id]
+    const trRes = await client.query<{
+      id: string;
+      challanNo: string;
+      fromStoreId: string;
+      toStoreId: string;
+      status: string;
+    }>(
+      `select id::text as id,
+              challan_no as "challanNo",
+              from_store_id::text as "fromStoreId",
+              to_store_id::text as "toStoreId",
+              status
+       from transfers
+       where id::text = $1 or challan_no = $1
+       limit 1`,
+      [transferId]
     );
+
     if (trRes.rowCount === 0) {
-      throw new Error('Transfer challan not found.');
+      await client.query('rollback');
+      return NextResponse.json({ error: 'Transfer challan not found.' }, { status: 404 });
     }
 
-    const transfer = trRes.rows[0];
+    const tr = trRes.rows[0];
+    const status = (tr.status || '').trim().toUpperCase();
 
-    const isReceivingManager =
-      auth.role === 'STORE_MANAGER' && callerStoreId === transfer.to_store_id;
-    const isVadodaraOwnerReceipt =
-      auth.role === 'OWNER_ADMIN' && transfer.to_store_id === 'vadodara';
+    if (status === 'RECEIVED' || status === 'RECEIVED_AT_DEST') {
+      await client.query('commit');
+      return NextResponse.json({ ok: true, alreadyReceived: true, transfer: tr });
+    }
 
-    if (!isReceivingManager && !isVadodaraOwnerReceipt) {
-      await client.query('ROLLBACK');
+    if (status === 'REJECTED') {
+      await client.query('rollback');
       return NextResponse.json(
-        {
-          error: `Access denied: Only the receiving authority for ${transfer.to_store_id.toUpperCase()} can approve this challan.`,
-        },
-        { status: 403 }
+        { error: 'Cannot receive a rejected challan.' },
+        { status: 400 }
       );
     }
 
-    if (transfer.status === 'RECEIVED') {
-      throw new Error('Transfer challan has already been received.');
+    let items = Array.isArray(body.items) ? body.items : [];
+
+    if (items.length === 0) {
+      const dbItems = await client.query<IncomingItem>(
+        `select variant_id::text as "variantId",
+                coalesce(sent_qty, received_qty, 1) as "receivedQty",
+                coalesce(sent_qty, 1) as "sentQty"
+         from transfer_items
+         where transfer_id::text = $1`,
+        [tr.id]
+      );
+      items = dbItems.rows;
     }
 
-    const [fromRes, toRes] = await Promise.all([
-      client.query(`select name from stores where id = $1`, [transfer.from_store_id]),
-      client.query(`select name from stores where id = $1`, [transfer.to_store_id]),
-    ]);
-    const fromName: string = fromRes.rows[0]?.name ?? transfer.from_store_id;
-    const toName: string = toRes.rows[0]?.name ?? transfer.to_store_id;
+    const colsRes = await client.query<{ column_name: string }>(
+      `select column_name
+       from information_schema.columns
+       where table_schema = 'public'
+         and table_name = 'transfers'`
+    );
+    const cols = new Set(colsRes.rows.map((r) => r.column_name));
 
-    let totalReceived = 0;
-    let hasDiscrepancy = false;
-
-    for (const line of body.items) {
-      const sentQty = Math.max(0, Math.floor(Number(line.sentQty)));
-      const receivedQty = Math.max(0, Math.floor(Number(line.receivedQty)));
-      const note = (line.discrepancyNote || '').trim() || null;
-
-      if (receivedQty < sentQty || note) {
-        hasDiscrepancy = true;
-      }
-      totalReceived += receivedQty;
-
-      await client.query(
-        `update transfer_items
-         set received_qty = $1, discrepancy_note = $2
-         where transfer_id = $3 and variant_id = $4`,
-        [receivedQty, note, transfer.id, line.variantId]
-      );
-
-      await client.query(
-        `insert into inventory (store_id, variant_id, available_qty, in_transit_qty)
-         values ($1, $2, $3, 0)
-         on conflict (store_id, variant_id)
-         do update set
-           in_transit_qty = greatest(0, inventory.in_transit_qty - $4),
-           available_qty = inventory.available_qty + $3,
-           updated_at = now()`,
-        [transfer.to_store_id, line.variantId, receivedQty, sentQty]
-      );
-
-      if (receivedQty > 0) {
-        await client.query(
-          `insert into stock_movements (movement_type, store_id, variant_id, delta_qty, reference_code, actor_role)
-           values ('TRANSFER_IN', $1, $2, $3, $4, $5)`,
-          [
-            transfer.to_store_id,
-            line.variantId,
-            receivedQty,
-            `CHALLAN #${transfer.challan_no}`,
-            auth.role,
-          ]
-        );
-      }
+    const sets = [`status = 'RECEIVED'`];
+    if (cols.has('received_at')) {
+      sets.push('received_at = coalesce(received_at, now())');
     }
 
-    await client.query(
-      `update transfers set status = 'RECEIVED', received_at = now() where id = $1`,
-      [transfer.id]
+    const updated = await client.query(
+      `update transfers
+       set ${sets.join(', ')}
+       where id::text = $1
+       returning id::text as id, challan_no as "challanNo", status`,
+      [tr.id]
     );
 
-    const approverLabel =
-      auth.role === 'OWNER_ADMIN' ? 'Owner / HQ' : `${toName} Store Manager`;
-    const title = `Challan #${transfer.challan_no} Approved & Received at ${toName}`;
-    const message = `${approverLabel} approved +${totalReceived} units from ${fromName}.${
-      hasDiscrepancy ? ' Discrepancy flagged—review challan.' : ''
-    }`;
-
-    // 1. Notify Owner / HQ (View Only)
-    await client.query(
-      `insert into notifications (title, message, transfer_id, recipient_role, recipient_store_id, can_approve, is_read)
-       values ($1, $2, $3, 'OWNER_ADMIN', null, false, false)`,
-      [title, message, transfer.id]
-    );
-
-    // 2. Notify Sending Store Manager (View Only, if sent from Mumbai or Delhi)
-    if (transfer.from_store_id !== 'vadodara') {
-      await client.query(
-        `insert into notifications (title, message, transfer_id, recipient_role, recipient_store_id, can_approve, is_read)
-         values ($1, $2, $3, 'STORE_MANAGER', $4, false, false)`,
-        [title, message, transfer.id, transfer.from_store_id]
+    for (const item of items) {
+      const rawVariantId = String(item.variantId ?? item.variant_id ?? '').trim();
+      const rawSku = String(item.sku ?? '').trim().toUpperCase();
+      const recvQty = Math.max(
+        0,
+        Math.floor(
+          Number(item.receivedQty ?? item.received_qty ?? item.qty ?? item.sentQty ?? 0) || 0
+        )
       );
+      if (recvQty <= 0) continue;
+
+      await client.query('savepoint sp_inv');
+      try {
+        let resolvedVariantId = rawVariantId;
+        if (!resolvedVariantId && rawSku) {
+          const vRes = await client.query<{ id: string }>(
+            `select id::text as id from variants where upper(sku) = $1 limit 1`,
+            [rawSku]
+          );
+          resolvedVariantId = vRes.rows[0]?.id ?? '';
+        }
+
+        if (resolvedVariantId) {
+          const invRes = await client.query(
+            `update inventory
+             set available_qty = coalesce(available_qty, 0) + $3,
+                 in_transit_qty = greatest(0, coalesce(in_transit_qty, 0) - $3)
+             where store_id::text = $1 and variant_id::text = $2`,
+            [tr.toStoreId, resolvedVariantId, recvQty]
+          );
+          if (invRes.rowCount === 0) {
+            await client.query(
+              `insert into inventory (store_id, variant_id, available_qty, in_transit_qty)
+               values ($1, $2, $3, 0)
+               on conflict do nothing`,
+              [tr.toStoreId, resolvedVariantId, recvQty]
+            );
+          }
+        }
+        await client.query('release savepoint sp_inv');
+      } catch {
+        await client.query('rollback to savepoint sp_inv');
+      }
     }
 
-    // 3. Notify Receiving Store Manager (View Only confirmation, if received at Mumbai or Delhi)
-    if (transfer.to_store_id !== 'vadodara') {
-      await client.query(
-        `insert into notifications (title, message, transfer_id, recipient_role, recipient_store_id, can_approve, is_read)
-         values ($1, $2, $3, 'STORE_MANAGER', $4, false, false)`,
-        [title, message, transfer.id, transfer.to_store_id]
-      );
-    }
+    await emitDualStoreTransferNotifications(client, {
+      event: 'RECEIVED',
+      transferId: tr.id,
+      challanNo: tr.challanNo,
+      fromStoreId: tr.fromStoreId,
+      toStoreId: tr.toStoreId,
+      actorStoreId: tr.toStoreId,
+    });
 
-    await client.query('COMMIT');
-    void sendArrivalAlerts({ title, message });
-
-    return NextResponse.json({ ok: true, challanNo: transfer.challan_no, totalReceived });
+    await client.query('commit');
+    return NextResponse.json({ ok: true, transfer: updated.rows[0] });
   } catch (err) {
-    await client.query('ROLLBACK');
+    await client.query('rollback').catch(() => {});
     const message = err instanceof Error ? err.message : 'Failed to confirm receipt.';
-    return NextResponse.json({ error: message }, { status: 400 });
+    return NextResponse.json({ error: message }, { status: 500 });
   } finally {
     client.release();
   }

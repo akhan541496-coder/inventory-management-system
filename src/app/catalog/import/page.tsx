@@ -16,6 +16,15 @@ AK-SAR-EMR-FREE,Banarasi Silk Saree,Couture,Emerald Green,FREE,32500,5007,12,mum
 AK-LEH-GHA-M,Mirror Work Lehenga,Bridal,Maroon,M,54000,6204,12,delhi,3
 AK-KUR-PST-L,Chanderi Kurta Set,Pret,Pastel Pink,L,12800,6206,12,vadodara,6`;
 
+function normalizeHeader(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/\(.*?\)/g, '')
+    .replace(/[₹$]/g, '')
+    .replace(/[^a-z0-9]/g, '')
+    .trim();
+}
+
 function normalizeStoreId(rawStore: string): string {
   const s = (rawStore || '').trim().toLowerCase();
   if (!s) return 'store-mum';
@@ -45,6 +54,14 @@ function splitCsvLine(line: string): string[] {
   return result;
 }
 
+function parseNumber(raw: string | undefined, fallback = NaN): number {
+  if (!raw) return fallback;
+  const cleaned = raw.replace(/[₹$,\s]/g, '').trim();
+  if (!cleaned) return fallback;
+  const n = Number(cleaned);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 function parseCsvText(csvText: string): {
   rows: ImportVariantRow[];
   errors: string[];
@@ -58,11 +75,36 @@ function parseCsvText(csvText: string): {
     return { rows: [], errors: ['Paste CSV rows or upload a .csv file first.'] };
   }
 
-  const firstCells = splitCsvLine(lines[0]).map((c) => c.toLowerCase());
-  const hasHeader =
-    firstCells.includes('sku') ||
-    firstCells.includes('stylename') ||
-    firstCells.includes('mrp');
+  const firstCells = splitCsvLine(lines[0]);
+  const normalizedHeaders = firstCells.map(normalizeHeader);
+
+  const hasHeader = normalizedHeaders.some((h) =>
+    ['sku', 'stylename', 'producttitle', 'mrp', 'price', 'qty', 'quantity'].includes(h)
+  );
+
+  const findCol = (aliases: string[]) =>
+    normalizedHeaders.findIndex((h) => aliases.includes(h));
+
+  const idxSku = hasHeader ? findCol(['sku']) : 0;
+  const idxStyle = hasHeader
+    ? findCol(['stylename', 'producttitle', 'title', 'style', 'name'])
+    : 1;
+  const idxCategory = hasHeader ? findCol(['category', 'cat']) : 2;
+  const idxColor = hasHeader ? findCol(['color', 'colour']) : 3;
+  const idxSize = hasHeader ? findCol(['size']) : 4;
+  const idxMrp = hasHeader ? findCol(['mrp', 'price', 'rate']) : 5;
+  const idxHsn = hasHeader ? findCol(['hsncode', 'hsn']) : 6;
+  const idxGst = hasHeader ? findCol(['gstpercent', 'gst']) : 7;
+  const idxStore = hasHeader
+    ? findCol(['storeid', 'store', 'branch'])
+    : firstCells.length <= 7
+    ? 3
+    : 8;
+  const idxQty = hasHeader
+    ? findCol(['qty', 'quantity', 'stock', 'availableqty'])
+    : firstCells.length <= 7
+    ? 5
+    : 9;
 
   const dataLines = hasHeader ? lines.slice(1) : lines;
   if (dataLines.length === 0) {
@@ -76,16 +118,23 @@ function parseCsvText(csvText: string): {
     const lineNum = hasHeader ? idx + 2 : idx + 1;
     const cols = splitCsvLine(line);
 
-    const sku = (cols[0] ?? '').toUpperCase();
-    const styleName = cols[1] ?? '';
-    const category = cols[2] || 'Festive';
-    const color = cols[3] || 'Standard';
-    const size = (cols[4] || 'FREE').toUpperCase();
-    const mrp = Number(cols[5]);
-    const hsnCode = cols[6] || '6204';
-    const gstPercent = Number(cols[7]) || 12;
-    const storeId = normalizeStoreId(cols[8] ?? 'store-mum');
-    const qty = Number(cols[9]);
+    const sku = (cols[idxSku >= 0 ? idxSku : 0] ?? '').toUpperCase();
+    const styleName = (cols[idxStyle >= 0 ? idxStyle : 1] ?? '').trim();
+    const category = (cols[idxCategory >= 0 ? idxCategory : 2] || 'Festive').trim();
+    const color = (idxColor >= 0 ? cols[idxColor] : 'Standard') || 'Standard';
+    const size = ((idxSize >= 0 ? cols[idxSize] : 'FREE') || 'FREE').toUpperCase();
+
+    const rawMrp = idxMrp >= 0 ? cols[idxMrp] : cols[4];
+    const mrp = parseNumber(rawMrp, 0);
+
+    const hsnCode = (idxHsn >= 0 ? cols[idxHsn] : '6204') || '6204';
+    const gstPercent = parseNumber(idxGst >= 0 ? cols[idxGst] : undefined, 12);
+
+    const rawStore = idxStore >= 0 ? cols[idxStore] : 'store-mum';
+    const storeId = normalizeStoreId(rawStore);
+
+    const rawQty = idxQty >= 0 ? cols[idxQty] : '';
+    const qty = parseNumber(rawQty, NaN);
 
     if (!sku) {
       errors.push(`Row ${lineNum}: Missing SKU.`);
@@ -96,11 +145,11 @@ function parseCsvText(csvText: string): {
       return;
     }
     if (!Number.isFinite(mrp) || mrp < 0) {
-      errors.push(`Row ${lineNum} (${sku}): Invalid MRP "${cols[5] ?? ''}".`);
+      errors.push(`Row ${lineNum} (${sku}): Invalid MRP "${rawMrp ?? ''}".`);
       return;
     }
-    if (!Number.isFinite(qty) || qty <= 0) {
-      errors.push(`Row ${lineNum} (${sku}): Quantity must be greater than 0.`);
+    if (!Number.isFinite(qty) || qty < 0) {
+      errors.push(`Row ${lineNum} (${sku}): Quantity must be 0 or greater.`);
       return;
     }
 
@@ -112,7 +161,7 @@ function parseCsvText(csvText: string): {
       size,
       mrp,
       hsnCode,
-      gstPercent,
+      gstPercent: Number.isFinite(gstPercent) ? gstPercent : 12,
       storeId,
       qty: Math.floor(qty),
     });
@@ -232,7 +281,7 @@ export default function CsvImportPage() {
             CSV Payload
           </label>
           <span className="text-xs text-stone-500">
-            Columns: <span className="font-mono">sku,styleName,category,color,size,mrp,hsnCode,gstPercent,storeId,qty</span>
+            Supports 10-col template or 7-col export (<span className="font-mono">SKU,Product Title,Category,Store,Price (₹),Quantity,Status</span>)
           </span>
         </div>
 

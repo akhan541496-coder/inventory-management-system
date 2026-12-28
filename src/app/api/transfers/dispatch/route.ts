@@ -1,214 +1,298 @@
-﻿import { NextResponse } from 'next/server';
-import { cookies } from 'next/headers';
-import { createServerClient } from '@supabase/ssr';
+import { NextRequest, NextResponse } from 'next/server';
 import { pool } from '@/lib/db';
+import { emitDualStoreTransferNotifications } from '@/lib/transferNotifications';
 
-export async function GET() {
-  return NextResponse.json({
-    ok: true,
-    route: '/api/transfers/dispatch',
-    message: 'Challan creation endpoint active.',
-  });
+interface DispatchBody {
+  id?: string;
+  transferId?: string;
+  fromStoreId?: string;
+  toStoreId?: string;
+  carrier?: string;
+  notes?: string;
+  actorRole?: string;
+  items?: Array<{
+    variantId?: string;
+    sku?: string;
+    sentQty?: number;
+    qty?: number;
+  }>;
 }
 
-async function getCallerProfile() {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-  if (!url || !anonKey) return null;
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-  const cookieStore = await cookies();
-  const supabase = createServerClient(url, anonKey, {
-    cookies: {
-      getAll() {
-        return cookieStore.getAll();
-      },
-      setAll() {},
-    },
-  });
+async function resolveStoreId(
+  client: { query: (sql: string, params?: unknown[]) => Promise<{ rows: Array<{ id: string }> }> },
+  rawInput?: string
+): Promise<string | null> {
+  const raw = (rawInput || '').trim();
+  if (!raw) return null;
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return null;
+  const lower = raw.toLowerCase();
+  const token = lower
+    .replace(/^store[-_\s]+/, '')
+    .replace(/\b(boutique|studio|store)\b/g, '')
+    .trim();
 
-  const res = await pool.query(
-    `select id, role, trim(store_id) as "storeId" from profiles where id = $1 limit 1`,
-    [user.id]
+  const colsRes = await client.query<{ column_name: string }>(
+    `select column_name
+     from information_schema.columns
+     where table_schema = 'public'
+       and table_name = 'stores'`
   );
-  return res.rows[0] ?? null;
-}
+  const storeCols = new Set(colsRes.rows.map((r) => r.column_name));
 
-async function resolveCanonicalStore(
-  client: import('pg').PoolClient,
-  rawId: string
-): Promise<{ id: string; name: string } | null> {
-  const clean = rawId.trim().toLowerCase();
-  if (!clean) return null;
+  const conditions: string[] = ['lower(id::text) = $1'];
+  if (storeCols.has('code')) conditions.push('lower(code) = $1');
+  if (storeCols.has('slug')) conditions.push('lower(slug) = $1');
+  if (storeCols.has('name')) conditions.push('lower(name) = $1');
 
-  const direct = await client.query(
-    `select id, name from stores where lower(trim(id)) = $1 limit 1`,
-    [clean]
+  const exact = await client.query(
+    `select id::text as id
+     from stores
+     where ${conditions.join(' or ')}
+     limit 1`,
+    [lower]
   );
-  if (direct.rows[0]) return direct.rows[0];
+  if (exact.rows[0]?.id) return exact.rows[0].id;
 
-  const keyword = clean.includes('mum')
-    ? '%mumbai%'
-    : clean.includes('del')
-    ? '%delhi%'
-    : clean.includes('vad')
-    ? '%vadodara%'
-    : `%${clean}%`;
+  if (token) {
+    const fuzzyConditions: string[] = ['lower(id::text) like $1'];
+    if (storeCols.has('code')) fuzzyConditions.push('lower(code) like $1');
+    if (storeCols.has('slug')) fuzzyConditions.push('lower(slug) like $1');
+    if (storeCols.has('name')) fuzzyConditions.push('lower(name) like $1');
 
-  const fuzzy = await client.query(
-    `select id, name from stores where lower(name) like $1 limit 1`,
-    [keyword]
-  );
-  return fuzzy.rows[0] ?? null;
-}
-
-export async function POST(request: Request) {
-  const caller = await getCallerProfile();
-  if (!caller || (caller.role !== 'OWNER_ADMIN' && caller.role !== 'STORE_MANAGER')) {
-    return NextResponse.json(
-      { error: 'Only Owner / HQ Admin or Store Manager can create challans.' },
-      { status: 403 }
+    const fuzzy = await client.query(
+      `select id::text as id
+       from stores
+       where ${fuzzyConditions.join(' or ')}
+       limit 1`,
+      [`%${token}%`]
     );
+    if (fuzzy.rows[0]?.id) return fuzzy.rows[0].id;
   }
 
-  const body = await request.json();
-  const rawFrom = String(body.fromStoreId || '');
-  const rawTo = String(body.toStoreId || '');
-  const carrier = String(body.carrier || '').trim() || 'Courier';
-  const items = Array.isArray(body.items) ? body.items : [];
+  return null;
+}
+
+export async function POST(req: NextRequest) {
+  const body = (await req.json().catch(() => ({}))) as DispatchBody;
+  const existingId = String(body.transferId ?? body.id ?? '').trim();
 
   const client = await pool.connect();
   try {
-    const fromStore = await resolveCanonicalStore(client, rawFrom);
-    const toStore = await resolveCanonicalStore(client, rawTo);
+    await client.query('begin');
 
-    if (!fromStore || !toStore || fromStore.id === toStore.id || items.length === 0) {
+    // Case 1: Dispatch an existing APPROVED challan by id or challan_no
+    if (existingId && (!body.fromStoreId || !body.toStoreId)) {
+      const existingRes = await client.query<{
+        id: string;
+        challanNo: string;
+        fromStoreId: string;
+        toStoreId: string;
+        status: string;
+      }>(
+        `select id::text as id,
+                challan_no as "challanNo",
+                from_store_id::text as "fromStoreId",
+                to_store_id::text as "toStoreId",
+                status
+         from transfers
+         where id::text = $1 or challan_no = $1
+         limit 1`,
+        [existingId]
+      );
+
+      if (existingRes.rowCount === 0) {
+        await client.query('rollback');
+        return NextResponse.json(
+          { error: 'Transfer challan not found.' },
+          { status: 404 }
+        );
+      }
+
+      const row = existingRes.rows[0];
+      const updated = await client.query<{
+        id: string;
+        challanNo: string;
+        status: string;
+      }>(
+        `update transfers
+         set status = 'DISPATCHED'
+         where id::text = $1
+         returning id::text as id,
+                   challan_no as "challanNo",
+                   status`,
+        [row.id]
+      );
+
+      await emitDualStoreTransferNotifications(client, {
+        event: 'DISPATCHED',
+        transferId: row.id,
+        challanNo: row.challanNo,
+        fromStoreId: row.fromStoreId,
+        toStoreId: row.toStoreId,
+        actorStoreId: row.fromStoreId,
+      });
+
+      await client.query('commit');
+      return NextResponse.json({ ok: true, transfer: updated.rows[0] });
+    }
+
+    // Case 2: Create a new challan
+    const rawFrom = body.fromStoreId;
+    const rawTo = body.toStoreId;
+
+    if (!rawFrom?.trim() || !rawTo?.trim()) {
+      await client.query('rollback');
       return NextResponse.json(
-        { error: `Invalid transfer stores (${rawFrom} -> ${rawTo}) or empty items.` },
+        { error: 'Both source and destination stores are required.' },
         { status: 400 }
       );
     }
 
-    if (caller.role === 'STORE_MANAGER' && caller.storeId) {
-      const callerStore = await resolveCanonicalStore(client, caller.storeId);
-      if (callerStore && callerStore.id !== fromStore.id) {
-        return NextResponse.json(
-          { error: `You can only create challans from ${callerStore.name}.` },
-          { status: 403 }
-        );
-      }
+    const fromStoreId = await resolveStoreId(client, rawFrom);
+    const toStoreId = await resolveStoreId(client, rawTo);
+
+    if (!fromStoreId || !toStoreId) {
+      await client.query('rollback');
+      return NextResponse.json(
+        {
+          error: `Unknown store mapping: from="${rawFrom}" -> ${fromStoreId ?? 'null'}, to="${rawTo}" -> ${toStoreId ?? 'null'}.`,
+        },
+        { status: 400 }
+      );
     }
 
-    await client.query('BEGIN');
+    if (fromStoreId === toStoreId) {
+      await client.query('rollback');
+      return NextResponse.json(
+        { error: 'Source and destination stores must be different.' },
+        { status: 400 }
+      );
+    }
 
-    const countRes = await client.query(`select count(*)::int as cnt from transfers`);
-    const nextNum = 101 + (countRes.rows[0]?.cnt ?? 0);
-    const challanNo = `TR-${nextNum}`;
-
-    // Stage 1: Created as PENDING_APPROVAL (stock is deducted only when sending store clicks Dispatch)
-    const trRes = await client.query(
-      `insert into transfers (challan_no, from_store_id, to_store_id, status, carrier, dispatched_at)
-       values ($1, $2, $3, 'PENDING_APPROVAL', $4, now())
-       returning id, challan_no as "challanNo", from_store_id as "fromStoreId",
-                 to_store_id as "toStoreId", status, carrier, dispatched_at as "dispatchedAt"`,
-      [challanNo, fromStore.id, toStore.id, carrier]
+    const tblRes = await client.query<{ table_name: string }>(
+      `select table_name
+       from information_schema.tables
+       where table_schema = 'public'
+         and table_name in ('transfers', 'transfer_challans')
+       order by case when table_name = 'transfers' then 0 else 1 end
+       limit 1`
     );
-    const transfer = trRes.rows[0];
+    const tableName = tblRes.rows[0]?.table_name ?? 'transfers';
 
-    let totalPieces = 0;
+    const colsRes = await client.query<{ column_name: string; data_type: string }>(
+      `select column_name, data_type
+       from information_schema.columns
+       where table_schema = 'public'
+         and table_name = $1`,
+      [tableName]
+    );
+    const colTypes = new Map(colsRes.rows.map((r) => [r.column_name, r.data_type]));
 
-    for (const item of items) {
-      const qty = Math.max(0, Math.floor(Number(item.sentQty ?? item.qty) || 0));
-      if (qty <= 0) continue;
+    const rawItems = Array.isArray(body.items) ? body.items : [];
+    if (rawItems.length === 0) {
+      await client.query('rollback');
+      return NextResponse.json(
+        { error: 'At least one item is required to create a challan.' },
+        { status: 400 }
+      );
+    }
 
-      let resolvedVariantId = item.variantId ? String(item.variantId).trim() : '';
-      if (item.sku) {
-        const skuLookup = await client.query(
-          `select id from variants where lower(trim(sku)) = $1 limit 1`,
-          [String(item.sku).trim().toLowerCase()]
+    const challanNo = `TR-${Math.floor(100 + Math.random() * 900)}-${Date.now()
+      .toString()
+      .slice(-4)}`;
+
+    const insertCols: string[] = [];
+    const insertVals: unknown[] = [];
+    const placeholders: string[] = [];
+
+    const pushCol = (c: string, v: unknown, castUuid = false) => {
+      insertCols.push(c);
+      insertVals.push(v);
+      placeholders.push(castUuid ? `$${insertVals.length}::uuid` : `$${insertVals.length}`);
+    };
+
+    if (colTypes.has('challan_no')) pushCol('challan_no', challanNo);
+    if (colTypes.has('from_store_id')) {
+      pushCol('from_store_id', fromStoreId, colTypes.get('from_store_id') === 'uuid');
+    }
+    if (colTypes.has('to_store_id')) {
+      pushCol('to_store_id', toStoreId, colTypes.get('to_store_id') === 'uuid');
+    }
+    if (colTypes.has('status')) pushCol('status', 'PENDING_APPROVAL');
+    if (colTypes.has('carrier') && body.carrier) pushCol('carrier', body.carrier);
+    if (colTypes.has('notes') && body.notes) pushCol('notes', body.notes);
+
+    const createdRes = await client.query<{ id: string; challanNo: string; status: string }>(
+      `insert into ${tableName} (${insertCols.join(', ')})
+       values (${placeholders.join(', ')})
+       returning id::text as id,
+                 challan_no as "challanNo",
+                 status`,
+      insertVals
+    );
+    const created = createdRes.rows[0];
+
+    const summaryParts: string[] = [];
+    for (const item of rawItems) {
+      const qty = Math.max(1, Math.floor(Number(item.sentQty ?? item.qty ?? 1) || 1));
+      let variantId = String(item.variantId ?? '').trim();
+      const sku = String(item.sku ?? '').trim().toUpperCase();
+
+      if (!variantId && sku) {
+        const vRes = await client.query<{ id: string }>(
+          `select id::text as id from variants where upper(sku) = $1 limit 1`,
+          [sku]
         );
-        if (skuLookup.rows[0]?.id) {
-          resolvedVariantId = skuLookup.rows[0].id;
+        variantId = vRes.rows[0]?.id ?? '';
+      }
+
+      summaryParts.push(`${qty} × ${sku || variantId || 'ITEM'}`);
+
+      if (variantId && UUID_RE.test(variantId) && UUID_RE.test(created.id)) {
+        await client.query('savepoint sp_item');
+        try {
+          await client.query(
+            `insert into transfer_items (transfer_id, variant_id, sent_qty, received_qty)
+             values ($1::uuid, $2::uuid, $3, 0)`,
+            [created.id, variantId, qty]
+          );
+          await client.query('release savepoint sp_item');
+        } catch {
+          await client.query('rollback to savepoint sp_item');
         }
       }
-      if (!resolvedVariantId) continue;
-
-      totalPieces += qty;
-
-      await client.query(
-        `insert into transfer_items (transfer_id, variant_id, sent_qty, received_qty)
-         values ($1, $2, $3, 0)`,
-        [transfer.id, resolvedVariantId, qty]
-      );
     }
 
-    const creatorLabel =
-      caller.role === 'OWNER_ADMIN' ? 'Owner / HQ' : `${fromStore.name} Manager`;
-    const isFromVadodara = fromStore.name.toLowerCase().includes('vadodara');
-    const isToVadodara = toStore.name.toLowerCase().includes('vadodara');
+    await emitDualStoreTransferNotifications(client, {
+      event: 'CREATED',
+      transferId: created.id,
+      challanNo: created.challanNo || challanNo,
+      fromStoreId,
+      toStoreId,
+      actorStoreId: fromStoreId,
+      itemSummary: summaryParts.join(', '),
+    });
 
-    // 1. Notify Receiving Store (can_approve = true -> Approve Challan)
-    await client.query(
-      `insert into notifications (title, message, transfer_id, recipient_role, recipient_store_id, can_approve, is_read)
-       values ($1, $2, $3, $4, $5, true, false)`,
-      [
-        `Step 1 — Approval Required: Challan #${challanNo} (${fromStore.name} → ${toStore.name})`,
-        `${creatorLabel} created Challan #${challanNo} (${totalPieces} pcs). Approve this challan so ${fromStore.name} can dispatch it.`,
-        transfer.id,
-        isToVadodara ? 'OWNER_ADMIN' : 'STORE_MANAGER',
-        isToVadodara ? null : toStore.id,
-      ]
-    );
-
-    // 2. Notify Sending Store (can_approve = false -> View Only until approved)
-    await client.query(
-      `insert into notifications (title, message, transfer_id, recipient_role, recipient_store_id, can_approve, is_read)
-       values ($1, $2, $3, $4, $5, false, false)`,
-      [
-        `Challan #${challanNo} Created (${fromStore.name} → ${toStore.name})`,
-        `Challan #${challanNo} (${totalPieces} pcs) sent to ${toStore.name} for approval. Dispatch unlocks once ${toStore.name} approves.`,
-        transfer.id,
-        isFromVadodara ? 'OWNER_ADMIN' : 'STORE_MANAGER',
-        isFromVadodara ? null : fromStore.id,
-      ]
-    );
-
-    // 3. If transfer is between Mumbai <-> Delhi, also notify Owner HQ (View Only)
-    if (!isFromVadodara && !isToVadodara) {
-      await client.query(
-        `insert into notifications (title, message, transfer_id, recipient_role, recipient_store_id, can_approve, is_read)
-         values ($1, $2, $3, 'OWNER_ADMIN', null, false, false)`,
-        [
-          `Challan #${challanNo} Created (${fromStore.name} → ${toStore.name})`,
-          `${fromStore.name} created Challan #${challanNo} (${totalPieces} pcs) for ${toStore.name}. Awaiting ${toStore.name} approval.`,
-          transfer.id,
-        ]
-      );
-    }
-
-    await client.query('COMMIT');
+    await client.query('commit');
 
     return NextResponse.json({
+      ok: true,
       transfer: {
-        ...transfer,
-        items: items.map((i: { variantId?: string; sentQty?: number; qty?: number }) => ({
-          variantId: i.variantId ?? '',
-          sentQty: Number(i.sentQty ?? i.qty ?? 0),
-          receivedQty: 0,
-        })),
+        id: created.id,
+        challanNo: created.challanNo || challanNo,
+        fromStoreId,
+        toStoreId,
+        status: created.status || 'PENDING_APPROVAL',
       },
     });
   } catch (err) {
-    await client.query('ROLLBACK');
-    console.error('[/api/transfers/dispatch] error:', err);
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'Failed to create challan' },
-      { status: 500 }
-    );
+    await client.query('rollback').catch(() => {});
+    const message = err instanceof Error ? err.message : 'Failed to create challan.';
+    console.error('[/api/transfers/dispatch] POST error:', err);
+    return NextResponse.json({ error: message }, { status: 500 });
   } finally {
     client.release();
   }

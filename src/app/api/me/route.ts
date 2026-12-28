@@ -46,14 +46,19 @@ export async function GET() {
     }
 
     if (!profile) {
+      const metaRole =
+        (user.app_metadata?.role as string | undefined) ??
+        (user.user_metadata?.role as string | undefined) ??
+        'STORE_STAFF';
+
       profile = {
         id: user.id,
         email: user.email,
         fullName: user.user_metadata?.full_name ?? user.email?.split('@')[0] ?? 'User',
-        role: 'STORE_STAFF',
-        storeId: null,
-        status: 'PENDING',
-        requestedRole: 'STORE_STAFF',
+        role: metaRole.trim().toUpperCase(),
+        storeId: (user.user_metadata?.store_id as string | undefined) ?? null,
+        status: String(user.user_metadata?.status ?? 'APPROVED').trim().toUpperCase(),
+        requestedRole: metaRole.trim().toUpperCase(),
       };
     }
 

@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import {
@@ -46,15 +46,19 @@ function formatStoreLabel(rawStoreId?: string | null): string {
 export function Sidebar() {
   const pathname = usePathname();
   const [role, setRole] = useState<Role | null>(null);
+  const [storeId, setStoreId] = useState<string | null>(null);
   const [storeLabel, setStoreLabel] = useState<string>('Mumbai • Delhi • Vadodara');
   const [unreadCount, setUnreadCount] = useState<number>(0);
+  const meLoadedRef = useRef(false);
+  const inFlightRef = useRef(false);
 
   const isAuthRoute = AUTH_ROUTES.includes(pathname);
 
   useEffect(() => {
-    if (isAuthRoute) return;
+    if (isAuthRoute || meLoadedRef.current) return;
+    meLoadedRef.current = true;
 
-    fetch('/api/me', { cache: 'no-store' })
+    fetch('/api/me', { cache: 'no-store', credentials: 'include' })
       .then((res) => res.text())
       .then((raw) => {
         if (!raw) return;
@@ -62,41 +66,82 @@ export function Sidebar() {
         if (data?.profile?.role) {
           setRole(data.profile.role);
         }
+        if (data?.profile?.storeId) {
+          setStoreId(data.profile.storeId);
+        }
         setStoreLabel(formatStoreLabel(data?.profile?.storeId));
       })
-      .catch(() => {});
+      .catch(() => {
+        meLoadedRef.current = false;
+      });
   }, [isAuthRoute]);
 
   const fetchUnreadCount = useCallback(async () => {
     if (isAuthRoute) return;
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+      return;
+    }
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     try {
-      const res = await fetch('/api/notifications', { cache: 'no-store' });
+      const params = new URLSearchParams();
+      if (storeId) params.set('storeId', storeId);
+      if (role) params.set('role', role);
+      const qs = params.toString();
+
+      const res = await fetch(`/api/notifications${qs ? `?${qs}` : ''}`, {
+        cache: 'no-store',
+        credentials: 'include',
+      });
       const raw = await res.text();
       const data = raw ? JSON.parse(raw) : {};
       if (res.ok && Array.isArray(data.notifications)) {
-        const count = data.notifications.filter(
-          (n: { isRead?: boolean }) => !n.isRead
-        ).length;
-        setUnreadCount(count);
+        if (typeof data.unreadCount === 'number') {
+          setUnreadCount(data.unreadCount);
+        } else {
+          const uniqueById = new Map<string, { isRead?: boolean }>();
+          for (const n of data.notifications as Array<{ id?: string; isRead?: boolean }>) {
+            if (n.id) uniqueById.set(n.id, n);
+          }
+          const count = Array.from(uniqueById.values()).filter((n) => !n.isRead).length;
+          setUnreadCount(count);
+        }
       }
     } catch {
       // Ignore transient polling errors
+    } finally {
+      inFlightRef.current = false;
     }
-  }, [isAuthRoute]);
+  }, [isAuthRoute, role, storeId]);
 
   useEffect(() => {
     if (isAuthRoute) return;
 
     void fetchUnreadCount();
-    const timer = setInterval(() => void fetchUnreadCount(), 10000);
-    const onSync = () => void fetchUnreadCount();
+    const timer = setInterval(() => void fetchUnreadCount(), 15000);
+    let syncTimeout: ReturnType<typeof setTimeout> | null = null;
+
+    const onSync = () => {
+      if (syncTimeout) clearTimeout(syncTimeout);
+      syncTimeout = setTimeout(() => void fetchUnreadCount(), 300);
+    };
+
+    const onCleared = (ev: Event) => {
+      if (syncTimeout) clearTimeout(syncTimeout);
+      const detail = (ev as CustomEvent<{ unreadCount?: number }>).detail;
+      setUnreadCount(typeof detail?.unreadCount === 'number' ? detail.unreadCount : 0);
+    };
+
     window.addEventListener('notifications-updated', onSync);
+    window.addEventListener('notifications-cleared', onCleared);
 
     return () => {
       clearInterval(timer);
+      if (syncTimeout) clearTimeout(syncTimeout);
       window.removeEventListener('notifications-updated', onSync);
+      window.removeEventListener('notifications-cleared', onCleared);
     };
-  }, [fetchUnreadCount, isAuthRoute, pathname]);
+  }, [fetchUnreadCount, isAuthRoute]);
 
   if (isAuthRoute) {
     return null;
@@ -118,12 +163,12 @@ export function Sidebar() {
 
       <nav className="flex-1 space-y-1">
         {visibleItems.map(({ href, label, icon: Icon }) => {
-         const isActive =
-  href === '/'
-    ? pathname === '/'
-    : href === '/catalog'
-    ? pathname === '/catalog'
-    : pathname === href || pathname.startsWith(`${href}/`);
+          const isActive =
+            href === '/'
+              ? pathname === '/'
+              : href === '/catalog'
+              ? pathname === '/catalog'
+              : pathname === href || pathname.startsWith(`${href}/`);
           const isNotifications = href === '/notifications';
 
           return (
